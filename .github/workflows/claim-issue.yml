@@ -20,9 +20,9 @@ on:
         type: number
         default: 3
       exclude-open-prs:
-        description: Only count issues without an open pull request from the contributor.
+        description: Only count issues without an open pull request from the contributor. Set to false to count every open issue assigned to them.
         type: boolean
-        default: false
+        default: true
       claim-labels:
         description: Comma-separated labels that open an issue for `/take`.
         type: string
@@ -66,6 +66,8 @@ jobs:
             const comment = context.payload.comment;
             const login = comment.user.login;
 
+            // Same block in claim-issue.yml and claim-reminders.yml; a test compares them.
+            const here = `${owner}/${repo}`.toLowerCase();
             // Quotes and fenced code don't count, so quoting a comment or
             // showing the command doesn't claim anything.
             const prose = (body) => {
@@ -92,6 +94,18 @@ jobs:
               }
               return own.join("\n");
             };
+            // The issues of this repository that a pull request text names.
+            const references = (text) => {
+              // A Markdown link's destination determines which repository it names.
+              const visible = prose(text.replace(/<!--[\s\S]*?-->/g, " "))
+                .replace(/`[^`\n]*`/g, " ")
+                .replace(/\[[^\]\n]*\]\(([^)\n]*)\)/g, " $1 ");
+              const ref = /(?:^|[\s([{,:;*_<~])(?:https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/issues\/|(?:([\w.-]+\/[\w.-]+))?#)(\d+)(?![a-z0-9])/gi;
+              return [...visible.matchAll(ref)]
+                .filter(([, url, slug]) => (url || slug || here).toLowerCase() === here)
+                .map(([, , , id]) => Number(id));
+            };
+            // End of the same block.
             const text = prose(comment.body);
             // Any comment starting with `/take` (or a line starting with it,
             // outside quotes and code blocks) claims the issue, regardless of
@@ -150,17 +164,7 @@ jobs:
             // are not evidence that the assignee has opened a PR for the issue.
             const coveredIssues = async () => {
               const covered = new Set();
-              const here = `${owner}/${repo}`.toLowerCase();
-              const references = (text) => {
-                // A Markdown link's destination determines which repository it names.
-                const visible = prose(text.replace(/<!--[\s\S]*?-->/g, " "))
-                  .replace(/`[^`\n]*`/g, " ")
-                  .replace(/\[[^\]\n]*\]\(([^)\n]*)\)/g, " $1 ");
-                const ref = /(?:^|[\s([{,:;*_<~])(?:https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/issues\/|(?:([\w.-]+\/[\w.-]+))?#)(\d+)(?![a-z0-9])/gi;
-                for (const [, url, slug, id] of visible.matchAll(ref)) {
-                  if ((url || slug || here).toLowerCase() === here) covered.add(Number(id));
-                }
-              };
+              const read = (text) => references(text).forEach((id) => covered.add(id));
 
               const fields = {
                 closingIssuesReferences: "number repository { nameWithOwner }",
@@ -209,12 +213,12 @@ jobs:
                 const { nodes, pageInfo } = repository.pullRequests;
                 for (const pr of nodes) {
                   if (pr.author?.login.toLowerCase() !== login.toLowerCase()) continue;
-                  references(pr.title);
-                  references(pr.body);
+                  read(pr.title);
+                  read(pr.body);
                   await readPages(pr, "closingIssuesReferences", (issue) => {
                     if (issue.repository.nameWithOwner.toLowerCase() === here) covered.add(issue.number);
                   });
-                  await readPages(pr, "commits", ({ commit }) => references(commit.message));
+                  await readPages(pr, "commits", ({ commit }) => read(commit.message));
                   if (covered.has(number)) return covered;
                 }
                 after = pageInfo.hasNextPage ? pageInfo.endCursor : null;
@@ -265,6 +269,10 @@ jobs:
               };
             };
             const numbers = (pulls) => [...new Set(pulls.map((pr) => `#${pr.number}`))];
+
+            // claim-reminders.yml finds refusals by this marker and tells the
+            // contributor once when they have room again.
+            const retry = `comment \`/take\` here again. I'll also remind you once you have room, if this issue is still free.\n<!-- claim-limit:${login} -->`;
 
             // Returns why `/take` can't assign the commenter, or nothing when
             // it can.
@@ -321,10 +329,10 @@ jobs:
                     const pending = held.filter((i) => !covered.has(i.number));
                     if (pending.length < max) return;
                     const list = pending.map((i) => `#${i.number}`).join(", ");
-                    return `You already hold ${pending.length} issues without your own open pull request (${list}). The limit is ${max}. Issues covered by your open pull requests here don't count. Finish one, give one up by commenting \`/untake\` on it, or reference the issue in your pull request title, description or commit message and retry \`/take\`.`;
+                    return `You already hold ${pending.length} issues without your own open pull request (${list}), and the limit is ${max}. Once you've opened a pull request that names one of them in its title, description or a commit message, or given one up by commenting \`/untake\` on it, ${retry}`;
                   }
                   const list = held.map((i) => `#${i.number}`).join(", ");
-                  return `You already hold ${held.length} open issues here (${list}), and the limit is ${max}. Please finish one of them first or give one up by commenting \`/untake\` on it, so others get a chance too.`;
+                  return `You already hold ${held.length} open issues here (${list}), and the limit is ${max}. Once one of them is finished, or you've given one up by commenting \`/untake\` on it, ${retry}`;
                 }
               }
             };
